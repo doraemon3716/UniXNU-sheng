@@ -1,0 +1,29 @@
+name: race-start-5
+
+on:
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "并发数量（默认 5）"
+        type: string
+        default: "5"
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  launch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger concurrent package runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COUNT: ${{ inputs.count }}
+        run: |
+          for i in $(seq 1 "$COUNT"); do
+            echo "Launching package attempt $i/$COUNT..."
+            gh workflow run package.yml --repo "$REPO" --ref main
+            sleep 2
+          done
