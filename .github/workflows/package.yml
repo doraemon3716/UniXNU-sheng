@@ -52,8 +52,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: package-${{ github.ref }}-${{ inputs.os }}-${{ inputs.page_size }}
-  cancel-in-progress: true
+  group: package-${{ github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   package:
@@ -126,7 +126,7 @@ jobs:
           ref: 81ee410728159b0c82156b15eff91b8adfc3cfc7
           path: device
           submodules: recursive
-      - name: patch ShengUfs partition name to unixnu
+      - name: patch ShengUfs to unixnu and set menu timeout to 4s
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -137,6 +137,14 @@ jobs:
           assert s.count(old) == 1, f"expected 1 match, got {s.count(old)}"
           p.write_text(s.replace(old, new, 1))
           print("Patched", p, "->", new)
+
+          b = Path("device/board.toml")
+          bt = b.read_text()
+          old_t = '"timeout" = 1'
+          new_t = '"timeout" = 4'
+          assert bt.count(old_t) == 1, f"expected 1 timeout match, got {bt.count(old_t)}"
+          b.write_text(bt.replace(old_t, new_t, 1))
+          print("Patched", b, "->", new_t)
           PY
       - uses: actions/checkout@v4
         with:
