@@ -126,7 +126,7 @@ jobs:
           ref: 81ee410728159b0c82156b15eff91b8adfc3cfc7
           path: device
           submodules: recursive
-      - name: patch ShengUfs to unixnu and set menu timeout to 4s
+      - name: patch ShengUfs to unixnu, timeout 4s, aks-data-identity=1
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -143,8 +143,13 @@ jobs:
           old_t = '"timeout" = 1'
           new_t = '"timeout" = 4'
           assert bt.count(old_t) == 1, f"expected 1 timeout match, got {bt.count(old_t)}"
-          b.write_text(bt.replace(old_t, new_t, 1))
-          print("Patched", b, "->", new_t)
+          bt = bt.replace(old_t, new_t, 1)
+          old_a = '"aks-data-identity=2"'
+          new_a = '"aks-data-identity=1"'
+          assert bt.count(old_a) == 1, f"expected 1 aks-data-identity match, got {bt.count(old_a)}"
+          bt = bt.replace(old_a, new_a, 1)
+          b.write_text(bt)
+          print("Patched", b, "->", new_t, new_a)
           PY
       - uses: actions/checkout@v4
         with:
