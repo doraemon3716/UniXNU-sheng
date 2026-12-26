@@ -4,26 +4,74 @@ on:
   workflow_dispatch:
     inputs:
       count:
-        description: "并发数量（默认 5）"
+        description: "每轮并发数量（默认 5）"
         type: string
         default: "5"
+      wait_minutes:
+        description: "每轮等待抢机器的分钟数（默认 5，可改 2-10）"
+        type: string
+        default: "5"
+      max_rounds:
+        description: "最多自动重试轮数（默认 6）"
+        type: string
+        default: "6"
 
 permissions:
   actions: write
   contents: read
 
 jobs:
-  launch:
+  race:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
-      - name: Trigger concurrent package runs
+      - name: Race for macos-26 runner
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           COUNT: ${{ inputs.count }}
+          WAIT_MIN: ${{ inputs.wait_minutes }}
+          MAX_ROUNDS: ${{ inputs.max_rounds }}
         run: |
-          for i in $(seq 1 "$COUNT"); do
-            echo "Launching package attempt $i/$COUNT..."
-            gh workflow run package.yml --repo "$REPO" --ref main
-            sleep 2
+          WAIT_SEC=$((WAIT_MIN * 60))
+          for round in $(seq 1 "$MAX_ROUNDS"); do
+            echo "=== 第 $round/$MAX_ROUNDS 轮：并发触发 $COUNT 个 package ==="
+            for i in $(seq 1 "$COUNT"); do
+              gh workflow run package.yml --repo "$REPO" --ref main
+              sleep 2
+            done
+
+            # 每 20 秒检查一次，直到有任务抢到机器或本轮超时
+            elapsed=0
+            winner=""
+            while [ "$elapsed" -lt "$WAIT_SEC" ]; do
+              sleep 20
+              elapsed=$((elapsed + 20))
+              winner=$(gh api "repos/$REPO/actions/workflows/package.yml/runs?per_page=15" \
+                --jq '[.workflow_runs[] | select(.status == "in_progress" or (.status == "completed" and .conclusion == "success"))][0].id // empty')
+              if [ -n "$winner" ]; then
+                echo "🎉 抢到机器了！Winner run ID: $winner"
+                break
+              fi
+              echo "等待中... ${elapsed}/${WAIT_SEC}s"
+            done
+
+            # 取消其他所有还在排队的任务
+            for status in queued waiting requested; do
+              IDS=$(gh api "repos/$REPO/actions/workflows/package.yml/runs?status=$status&per_page=20" \
+                --jq ".workflow_runs[] | select(.id != ${winner:-0}) | .id")
+              for id in $IDS; do
+                echo "取消排队任务: $id"
+                gh run cancel "$id" --repo "$REPO" || true
+              done
+            done
+
+            if [ -n "$winner" ]; then
+              echo "已锁定胜出任务 $winner，其余排队已全部清理！"
+              exit 0
+            fi
+            echo "第 $round 轮无人接单，准备进入下一轮..."
+            sleep 10
           done
+          echo "已达最大重试轮数 $MAX_ROUNDS，请稍后再试。"
+          exit 1
