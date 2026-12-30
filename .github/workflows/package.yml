@@ -1,14 +1,14 @@
 name: package
 
-# Based on UniXNU/UniXNU-sheng v1.1.0 (f9d82c2b3be6e389939aa3fb9094ac328827cbf7)
+# Based on UniXNU/UniXNU-sheng v1.1.2 (d08f67e108e3a123ad42b42c308fbc417da20951)
 # Customizations for dual-boot Xiaomi Pad 6S Pro (sheng, 12 GB RAM):
-#   1. Pin device checkout to v1.1.0 commit (companion-pins.toml auto-pins UniXNU/NativeMetal/uefi-sheng)
+#   1. Pin device checkout to v1.1.2 commit (companion-pins.toml auto-pins UniXNU/NativeMetal/uefi-sheng)
 #   2. Concurrency grouped per github.run_id (cancel-in-progress: false) for race-start-5
 #   3. Default inputs: ram=12gb, data_size_gib=60, unique_chip_id=7e4a9c2f
 #   4. Cache key includes data_gib
 #   5. Patch ShengUfs/RootLayout.h: "userdata" -> "unixnu" (isolates Android userdata)
 #   6. Patch board.toml: "timeout" = 1 -> "timeout" = 4 (4s boot menu)
-#   Note: v1.1.0 already defaults to aks-data-identity=1 (no patch needed).
+#   Note: v1.1.2 already defaults to aks-data-identity=1 (no patch needed).
 
 on:
   workflow_dispatch:
@@ -74,7 +74,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU-sheng
-          ref: f9d82c2b3be6e389939aa3fb9094ac328827cbf7
+          ref: d08f67e108e3a123ad42b42c308fbc417da20951
           path: device
           submodules: recursive
 
