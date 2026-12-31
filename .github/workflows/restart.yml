@@ -4,17 +4,21 @@ on:
   workflow_dispatch:
     inputs:
       count:
-        description: "并发抢机器数量（默认 5）"
+        description: "每轮并发抢机器数量（默认 5）"
         type: string
         default: "5"
+      round_wait_minutes:
+        description: "每轮等待接单分钟数，超时无接单则取消本轮并自动重试（默认 5）"
+        type: string
+        default: "5"
+      max_rounds:
+        description: "最多自动重试轮数（默认 12，即约 60 分钟）"
+        type: string
+        default: "12"
       poll_seconds:
         description: "检查间隔秒数（默认 15）"
         type: string
         default: "15"
-      max_wait_minutes:
-        description: "最长等待分钟数，超时后不再自动取消（默认 30）"
-        type: string
-        default: "30"
 
 permissions:
   actions: write
@@ -23,60 +27,85 @@ permissions:
 jobs:
   race:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
-      - name: Trigger concurrent package runs and keep only the first winner
+      - name: Race 5 concurrent package runs with 5-minute auto-retry
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           COUNT: ${{ inputs.count }}
+          ROUND_MIN: ${{ inputs.round_wait_minutes }}
+          MAX_ROUNDS: ${{ inputs.max_rounds }}
           POLL: ${{ inputs.poll_seconds }}
-          MAX_MIN: ${{ inputs.max_wait_minutes }}
         run: |
           set -euo pipefail
 
-          # 1. 记录触发前已有的最大 run ID，避免误匹配历史成功记录
-          MAX_BEFORE=$(gh api "repos/$REPO/actions/workflows/package.yml/runs?per_page=10" \
-            --jq '[.workflow_runs[].id] | max // 0')
-          echo "Baseline max run id before launch: $MAX_BEFORE"
+          for round in $(seq 1 "$MAX_ROUNDS"); do
+            echo "========================================"
+            echo "Round $round/$MAX_ROUNDS starting..."
+            echo "========================================"
 
-          # 2. 并发触发 COUNT 个 package 任务
-          for i in $(seq 1 "$COUNT"); do
-            echo "Launching package attempt $i/$COUNT..."
-            gh workflow run package.yml --repo "$REPO" --ref main
-            sleep 2
+            # 1. 记录本轮触发前的最大 run ID，只跟踪本轮新任务
+            MAX_BEFORE=$(gh api "repos/$REPO/actions/workflows/package.yml/runs?per_page=10" \
+              --jq '[.workflow_runs[].id] | max // 0')
+            echo "Baseline max run id: $MAX_BEFORE"
+
+            # 2. 并发触发 COUNT 个 package 任务
+            for i in $(seq 1 "$COUNT"); do
+              echo "  Launching attempt $i/$COUNT..."
+              gh workflow run package.yml --repo "$REPO" --ref main
+              sleep 2
+            done
+
+            # 3. 轮询本轮任务（最多等 ROUND_MIN 分钟）
+            DEADLINE=$(( $(date +%s) + ROUND_MIN * 60 ))
+            while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+              sleep "$POLL"
+
+              RUNS_JSON=$(gh api "repos/$REPO/actions/workflows/package.yml/runs?per_page=25")
+
+              # 有任意 1 个进入 in_progress 或 success 即视为抢到机器
+              WINNER=$(echo "$RUNS_JSON" | jq -r --argjson base "$MAX_BEFORE" \
+                '[.workflow_runs[] | select(.id > $base and (.status == "in_progress" or (.status == "completed" and .conclusion == "success")))] | sort_by(.id) | .[0].id // empty')
+
+              if [ -n "$WINNER" ]; then
+                echo "Winner detected in round $round: run $WINNER! Cancelling others..."
+                OTHERS=$(echo "$RUNS_JSON" | jq -r --argjson base "$MAX_BEFORE" --argjson win "$WINNER" \
+                  '.workflow_runs[] | select(.id > $base and .id != $win and (.status != "completed")) | .id')
+                for rid in $OTHERS; do
+                  echo "  Cancelling run $rid..."
+                  gh api -X POST "repos/$REPO/actions/runs/$rid/cancel" >/dev/null || true
+                done
+                echo "Done. Kept winner run $WINNER."
+                exit 0
+              fi
+
+              ACTIVE=$(echo "$RUNS_JSON" | jq -r --argjson base "$MAX_BEFORE" \
+                '[.workflow_runs[] | select(.id > $base and .status != "completed")] | length')
+              echo "  Waiting... ($ACTIVE new runs still queued/pending)"
+
+              # 如果本轮 5 个已经提前全部失败/结束，不等满 5 分钟直接进下一轮
+              if [ "$ACTIVE" -eq 0 ]; then
+                echo "All runs in round $round ended without starting. Retrying..."
+                break
+              fi
+            done
+
+            # 4. 本轮 5 分钟仍无人接单：取消本轮剩余排队任务，避免堆积，然后自动进入下一轮
+            echo "Round $round timed out (${ROUND_MIN}m) with no runner. Cleaning up round runs..."
+            RUNS_JSON=$(gh api "repos/$REPO/actions/workflows/package.yml/runs?per_page=25")
+            LEFTOVERS=$(echo "$RUNS_JSON" | jq -r --argjson base "$MAX_BEFORE" \
+              '.workflow_runs[] | select(.id > $base and .status != "completed") | .id')
+            for rid in $LEFTOVERS; do
+              echo "  Cancelling stale queued run $rid..."
+              gh api -X POST "repos/$REPO/actions/runs/$rid/cancel" >/dev/null || true
+            done
+
+            if [ "$round" -lt "$MAX_ROUNDS" ]; then
+              echo "Waiting 5s before starting round $((round + 1))..."
+              sleep 5
+            fi
           done
 
-          # 3. 轮询本次新任务，一旦有 1 个进入 in_progress 或 success，立即取消其他本次新任务
-          DEADLINE=$(( $(date +%s) + MAX_MIN * 60 ))
-          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
-            sleep "$POLL"
-
-            RUNS_JSON=$(gh api "repos/$REPO/actions/workflows/package.yml/runs?per_page=20")
-
-            # 只检查 id > MAX_BEFORE 的本次任务
-            WINNER=$(echo "$RUNS_JSON" | jq -r --argjson base "$MAX_BEFORE" \
-              '[.workflow_runs[] | select(.id > $base and (.status == "in_progress" or (.status == "completed" and .conclusion == "success")))] | sort_by(.id) | .[0].id // empty')
-
-            if [ -n "$WINNER" ]; then
-              echo "Winner detected: run $WINNER! Cancelling other queued/waiting new runs..."
-              OTHERS=$(echo "$RUNS_JSON" | jq -r --argjson base "$MAX_BEFORE" --argjson win "$WINNER" \
-                '.workflow_runs[] | select(.id > $base and .id != $win and (.status == "queued" or .status == "waiting" or .status == "requested" or .status == "pending" or .status == "in_progress")) | .id')
-              for rid in $OTHERS; do
-                echo "Cancelling run $rid..."
-                gh api -X POST "repos/$REPO/actions/runs/$rid/cancel" >/dev/null || true
-              done
-              echo "Done. Kept winner run $WINNER."
-              exit 0
-            fi
-
-            ACTIVE=$(echo "$RUNS_JSON" | jq -r --argjson base "$MAX_BEFORE" \
-              '[.workflow_runs[] | select(.id > $base and .status != "completed")] | length')
-            echo "No winner yet ($ACTIVE new runs still waiting/queued)..."
-            if [ "$ACTIVE" -eq 0 ]; then
-              echo "All new runs have already finished without starting successfully."
-              exit 1
-            fi
-          done
-
-          echo "Reached max wait time (${MAX_MIN}m) with no winner; leaving runs as-is."
+          echo "Reached max rounds ($MAX_ROUNDS) with no runner picked up."
+          exit 1
